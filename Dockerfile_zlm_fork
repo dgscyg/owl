@@ -15,6 +15,13 @@
 ARG ZLM_IMAGE=ghcr.io/dgscyg/zlmediakit:webrtc-burst-fix
 
 # ============================================
+# 阶段 0: fork ZLMediaKit 运行时镜像
+# ============================================
+# BuildKit 不支持 COPY --from=${ARG} 变量展开，
+# 故先经 FROM ${ZLM_IMAGE} 定义具名阶段，后续 COPY --from=zlm 取内容
+FROM ${ZLM_IMAGE} AS zlm
+
+# ============================================
 # 阶段 1: 构建 Python 依赖
 # ============================================
 # 与 Dockerfile_ai 保持一致（AI 分析功能依赖），使用默认 pypi 源（GH Actions 网络直连）
@@ -44,9 +51,6 @@ RUN pip3 install --no-cache-dir --break-system-packages --target=/python-package
 # fork MediaServer 为 ubuntu:24.04 构建（glibc>=2.38），动态依赖 libssl3/libsrtp2-1/libstdc++
 FROM ubuntu:24.04
 
-# 将全局 ARG 引入当前构建阶段（COPY --from 展开用）
-ARG ZLM_IMAGE
-
 ENV TZ=Asia/Shanghai
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
@@ -65,7 +69,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean
 
 # fork ZLM: MediaServer + config.ini + default.pem + ZLM 自带 www（随后被 owl 前端覆盖）
-COPY --from=${ZLM_IMAGE} /opt/media/bin /opt/media/bin
+COPY --from=zlm /opt/media/bin /opt/media/bin
 
 # 静态 ffmpeg/ffprobe
 COPY --from=mwader/static-ffmpeg:6.1 /ffmpeg /usr/local/bin/ffmpeg
