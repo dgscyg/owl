@@ -1,0 +1,109 @@
+name: Build owl (custom ZLM) image
+
+# 镜像流水线（仅本分支）：owl + dgscyg/ZLMediaKit fork (webrtc-burst-fix) + 前端 + AI 依赖
+# 产物：ghcr.io/dgscyg/owl:custom-zlm（滚动）与 :custom-zlm-<sha>（不可变）
+# 说明：
+#  - ZLM 基础镜像 ghcr.io/dgscyg/zlmediakit:webrtc-burst-fix 为公开镜像，匿名可拉，
+#    滚动 tag 随 fork 分支新提交自动前移（workflow_dispatch 可用 zlm_image 输入锁定 sha）
+#  - 仅 linux/amd64：ZLM fork 镜像当前只有 amd64（多架构需先在 ZLM 仓加 QEMU 构建）
+#  - www 前端产物不在 owl 仓库（.gitignore 忽略），从 dgscyg/gb28181_web fork 源码构建
+
+on:
+  push:
+    branches: [custom-zlm]
+  workflow_dispatch:
+    inputs:
+      zlm_image:
+        description: "ZLM 基础镜像 ref（留空=滚动 tag；锁定填 webrtc-burst-fix-<full-sha>）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/dgscyg/owl
+  ZLM_DEFAULT: ghcr.io/dgscyg/zlmediakit:webrtc-burst-fix
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout owl
+        uses: actions/checkout@v4
+
+      - name: Checkout 前端 fork (gb28181_web)
+        uses: actions/checkout@v4
+        with:
+          repository: dgscyg/gb28181_web
+          ref: main
+          path: gb28181_web
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: gb28181_web/package-lock.json
+
+      - name: Build www（前端）
+        run: |
+          cd gb28181_web
+          # 上游 package-lock.json 与 package.json 暂失同步，npm ci 会失败，改用 npm install
+          npm install --no-audit --no-fund
+          npm run build
+          cp -r dist ../www
+          ls ../www
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build gowvp (linux/amd64)
+        run: |
+          HASH="$(git log -n1 --pretty=format:'%h-%cd' --date=format:%y%m%d | awk '{print $1}')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -trimpath \
+            -ldflags="-s -w \
+              -X main.buildVersion=custom-zlm-${SHORT_SHA} \
+              -X main.gitBranch=${GITHUB_REF_NAME} \
+              -X main.gitHash=${HASH} \
+              -X main.buildTimeAt=$(date +%s) \
+              -X main.release=true \
+            " \
+            -o build/linux_amd64/bin ./main.go
+          ls -la build/linux_amd64/bin
+
+      - name: Resolve ZLM image ref
+        id: zlm
+        run: |
+          ref="${{ inputs.zlm_image }}"
+          if [ -z "$ref" ]; then ref="${ZLM_DEFAULT}"; fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "ZLM base image: $ref"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ghcr
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile_zlm_fork
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            ZLM_IMAGE=${{ steps.zlm.outputs.ref }}
+          tags: |
+            ${{ env.IMAGE }}:custom-zlm
+            ${{ env.IMAGE }}:custom-zlm-${{ github.sha }}

@@ -1,0 +1,99 @@
+# owl 融合镜像 —— ZLMediaKit 换用 dgscyg/ZLMediaKit fork (webrtc-burst-fix)
+# 结构与 Dockerfile_ai 同构（python AI 依赖 + analysis + 静态 ffmpeg），
+# 唯一实质差异是 ZLM 二进制来源：
+#   官方: COPY --from=zlmediakit/zlmediakit:master     (debian 系)
+#   fork : COPY --from=ghcr.io/dgscyg/zlmediakit:webrtc-burst-fix (ubuntu:24.04 构建)
+#
+# fork 镜像由 dgscyg/ZLMediaKit 仓库 .github/workflows/webrtc-burst-fix.yml 构建并公开推送：
+#   ghcr.io/dgscyg/zlmediakit:webrtc-burst-fix            滚动 tag，随分支新提交自动前移
+#   ghcr.io/dgscyg/zlmediakit:webrtc-burst-fix-<full-sha> 不可变 pin
+# 需要锁定 ZLM 版本时：
+#   docker build --build-arg ZLM_IMAGE=ghcr.io/dgscyg/zlmediakit:webrtc-burst-fix-<full-sha> ...
+#
+# 注意：fork 镜像当前仅 linux/amd64（上游 workflow 未做多架构构建），本镜像同样仅 amd64。
+
+ARG ZLM_IMAGE=ghcr.io/dgscyg/zlmediakit:webrtc-burst-fix
+
+# ============================================
+# 阶段 1: 构建 Python 依赖
+# ============================================
+# 与 Dockerfile_ai 保持一致（AI 分析功能依赖），使用默认 pypi 源（GH Actions 网络直连）
+FROM ubuntu:24.04 AS python-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+# --no-deps: 避免安装 sympy 等可选依赖
+# --only-binary :all:: 强制只安装预编译包
+RUN pip3 install --no-cache-dir --break-system-packages --target=/python-packages --no-deps --only-binary :all: onnxruntime && \
+    pip3 install --no-cache-dir --break-system-packages --target=/python-packages --only-binary :all: \
+        grpcio \
+        opencv-python-headless \
+        numpy \
+        requests \
+        protobuf \
+        packaging \
+        coloredlogs \
+        flatbuffers
+
+# ============================================
+# 阶段 2: 最终运行镜像
+# ============================================
+# fork MediaServer 为 ubuntu:24.04 构建（glibc>=2.38），动态依赖 libssl3/libsrtp2-1/libstdc++
+FROM ubuntu:24.04
+
+# 将全局 ARG 引入当前构建阶段（COPY --from 展开用）
+ARG ZLM_IMAGE
+
+ENV TZ=Asia/Shanghai
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/opt/media/bin/analysis:/python-packages
+
+WORKDIR /opt/media/bin/
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    tzdata \
+    python3 \
+    libpython3.12 \
+    libssl3t64 \
+    libsrtp2-1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# fork ZLM: MediaServer + config.ini + default.pem + ZLM 自带 www（随后被 owl 前端覆盖）
+COPY --from=${ZLM_IMAGE} /opt/media/bin /opt/media/bin
+
+# 静态 ffmpeg/ffprobe
+COPY --from=mwader/static-ffmpeg:6.1 /ffmpeg /usr/local/bin/ffmpeg
+COPY --from=mwader/static-ffmpeg:6.1 /ffprobe /usr/local/bin/ffprobe
+
+# 从构建阶段复制 Python 包
+COPY --from=python-builder /python-packages /python-packages
+
+ARG TARGETARCH
+
+RUN mkdir -p configs && \
+    ln -sf /usr/local/bin/ffmpeg /usr/bin/ffmpeg && \
+    ln -sf /usr/local/bin/ffmpeg /opt/media/bin/ffmpeg && \
+    ln -sf /usr/local/bin/ffprobe /usr/bin/ffprobe
+
+# 应用文件：
+#   build/linux_<arch>/bin —— gowvp 二进制，由 CI 内 go build 产出（见 build-owl-fork.yml）
+#   www                    —— 前端产物，由 CI 从 dgscyg/gb28181_web 构建产出（仓库本身不含 www/）
+#   analysis               —— AI 分析脚本
+COPY ./build/linux_${TARGETARCH}/bin ./gowvp
+COPY ./www ./www
+COPY ./analysis ./analysis
+
+LABEL Name=gowvp \
+      Version=0.1.0 \
+      Maintainer="dgscyg" \
+      Description="gowvp & zlmediakit(webrtc-burst-fix fork) & ai"
+
+EXPOSE 15123 1935 8080 554 50051 20000-20100/udp 20000-20100
+
+CMD ["./gowvp"]

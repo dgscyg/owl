@@ -2,3 +2,7 @@ __pycache__/
 *.yaml
 *.pt
 webhook_openapi.yaml
+# CI 前端源码 checkout（含 node_modules，勿进构建上下文）
+gb28181_web/
+node_modules/
+*.zip
