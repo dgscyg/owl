@@ -13,21 +13,25 @@ import (
 // 4. 不会去重
 // 如何使用?
 // 1. 通过 NewCatalogRecv 创建一个新的收集器
-// 2. s.createCh <- deviceID
+// 2. s.createCh <- createRequest
 // 3. s.catalog.msg <- &CollectorMsg[Channel]{Data: &c, Total: msg.SumNum, Key: msg.DeviceID}
 type Collector[T any] struct {
 	data       map[string]*Content[T]
 	msg        chan *CollectorMsg[T]
-	createCh   chan string
+	createCh   chan createRequest
 	noRepeatFn NoRepeatFn[T]
 	observer   *Observer
 }
 
+type createRequest struct {
+	key   string
+	ready chan struct{}
+}
+
 func (c *Collector[T]) Run(key string) {
-	select {
-	case c.createCh <- key:
-	default:
-	}
+	ready := make(chan struct{})
+	c.createCh <- createRequest{key: key, ready: ready}
+	<-ready
 }
 
 func (c *Collector[T]) Write(info *CollectorMsg[T]) {
@@ -48,7 +52,7 @@ func NewCollector[T any](noRepeatFn NoRepeatFn[T]) *Collector[T] {
 	return &Collector[T]{
 		data:       make(map[string]*Content[T]),
 		msg:        make(chan *CollectorMsg[T], 512),
-		createCh:   make(chan string, 100),
+		createCh:   make(chan createRequest, 100),
 		noRepeatFn: noRepeatFn,
 		observer:   NewObserver(),
 	}
@@ -89,8 +93,9 @@ func (c *Collector[T]) Start(save func(string, []*T)) {
 					continue
 				}
 			}
-		case v := <-c.createCh:
-			c.data[v] = &Content[T]{lastUpdateAt: time.Now(), data: make([]*T, 0, 2), total: -1}
+		case request := <-c.createCh:
+			c.data[request.key] = &Content[T]{lastUpdateAt: time.Now(), data: make([]*T, 0, 2), total: -1}
+			close(request.ready)
 		case msg := <-c.msg:
 			data, exist := c.data[msg.Key]
 			if !exist {

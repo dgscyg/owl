@@ -78,12 +78,13 @@ func (g *GB28181API) QueryCatalog(deviceID string) error {
 		return ErrDeviceOffline
 	}
 
+	// 必须先同步建立收集键，再发出查询；否则设备响应过快时会在收集器中被丢弃。
+	g.catalog.Run(deviceID)
 	_, err := g.svr.wrapRequest(ipc, sip.MethodMessage, &sip.ContentTypeXML, sip.GetCatalogXML(deviceID))
 	if err != nil {
 		return err
 	}
 
-	g.catalog.Run(deviceID)
 	g.catalog.Wait(deviceID)
 	return nil
 }
