@@ -3,6 +3,9 @@ package gbadapter
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/gowvp/owl/internal/core/ipc"
 	"github.com/gowvp/owl/internal/core/sms"
@@ -15,7 +18,19 @@ type Adapter struct {
 	adapter ipc.Adapter
 	gbs     *gbs.Server
 	smsCore sms.Core
+
+	// OnStreamNotFound 防抖：避免 ZLM webhook 在短时间内反复触发 Play
+	// 导致 INVITE 风暴——每次 Play 都会关闭旧 RTP 端口、开新端口、重发 INVITE，
+	// 平台侧 PS 推流被打断，WebRTC 收到不完整帧后发 PLI，形成卡顿循环。
+	// 防抖窗口内重复的 onStreamNotFound 直接跳过，已有流不重新 INVITE。
+	playDebounceMu sync.Mutex
+	playDebounce   map[string]time.Time
 }
+
+// playDebounceWindow 是同一通道两次 Play 之间的最小间隔。
+// 平台桥接 ffmpeg bring-up 约 3-5 秒，加上 PS 推流建立时间，
+// 10 秒窗口可以覆盖一次完整的 INVITE → 200 → RTP → 流注册周期。
+const playDebounceWindow = 10 * time.Second
 
 // DeleteDevice implements ipc.Protocoler.
 func (a *Adapter) DeleteDevice(ctx context.Context, device *ipc.Device) error {
@@ -47,11 +62,30 @@ func (a *Adapter) OnStreamChanged(ctx context.Context, app, stream string) error
 }
 
 // OnStreamNotFound implements ipc.Protocoler.
+// ZLM 在流不存在时会反复触发此 webhook（包括 WebRTC 协商失败后前端重试），
+// 不加防抖会导致 INVITE 风暴：每次 Play 都关闭旧 RTP 端口、开新端口、重发
+// INVITE，平台侧 PS 推流被反复打断，画面卡顿。
 func (a *Adapter) OnStreamNotFound(ctx context.Context, app string, stream string) error {
 	ch, err := a.adapter.GetChannel(ctx, stream)
 	if err != nil {
 		return err
 	}
+
+	// 防抖：同一通道在窗口内只允许一次 Play
+	a.playDebounceMu.Lock()
+	if a.playDebounce == nil {
+		a.playDebounce = make(map[string]time.Time)
+	}
+	key := ch.DeviceID + ":" + ch.ChannelID
+	if last, ok := a.playDebounce[key]; ok && time.Since(last) < playDebounceWindow {
+		a.playDebounceMu.Unlock()
+		slog.Debug("OnStreamNotFound 防抖跳过，流正在建立中",
+			"device_id", ch.DeviceID, "channel_id", ch.ChannelID,
+			"elapsed", time.Since(last).String())
+		return nil
+	}
+	a.playDebounce[key] = time.Now()
+	a.playDebounceMu.Unlock()
 
 	dev, err := a.adapter.GetDevice(ctx, ch.DID)
 	if err != nil {
