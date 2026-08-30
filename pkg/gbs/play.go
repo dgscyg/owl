@@ -92,8 +92,7 @@ func (g *GB28181API) Play(in *PlayInput) error {
 		// 流已存在：如果 INVITE 已完成（Resp != nil），说明流正在建立或已建立，
 		// 不要打断它——重复 INVITE 会关闭旧 RTP 端口、开新端口，平台侧 PS 推流
 		// 被反复中断导致画面卡顿。仅在 INVITE 未完成时才重新尝试。
-		existingStream := existing.(*Streams)
-		if existingStream.Resp != nil {
+		if existing.Resp != nil {
 			log.Debug("PLAY 已存在活跃流，跳过重复 INVITE",
 				"device_id", in.Channel.DeviceID, "channel_id", in.Channel.ChannelID)
 			return nil
